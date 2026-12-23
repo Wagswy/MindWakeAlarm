@@ -8,8 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
-import android.media.MediaPlayer
-import android.media.RingtoneManager
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.os.Build
 import android.os.IBinder
 import android.os.VibrationEffect
@@ -18,10 +18,17 @@ import android.os.VibratorManager
 import androidx.core.app.NotificationCompat
 import com.mindwake.alarm.R
 import com.mindwake.alarm.ui.ringing.AlarmRingingActivity
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.min
+import kotlin.math.sin
 
 class AlarmForegroundService : Service() {
 
-    private var mediaPlayer: MediaPlayer? = null
+    private val isTonePlaying = AtomicBoolean(false)
+    private var toneThread: Thread? = null
+    private var audioTrack: AudioTrack? = null
     private var vibrator: Vibrator? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -77,7 +84,6 @@ class AlarmForegroundService : Service() {
                 startSound()
                 if (vibrate) startVibration()
 
-                // Launch ringing UI directly if app is in foreground / permitted
                 runCatching { startActivity(fullScreenIntent) }
             }
         }
@@ -86,23 +92,139 @@ class AlarmForegroundService : Service() {
 
     private fun startSound() {
         stopSound()
-        val alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        isTonePlaying.set(true)
 
-        runCatching {
-            mediaPlayer = MediaPlayer().apply {
-                setDataSource(applicationContext, alarmUri)
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ALARM)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build()
+        toneThread = Thread {
+            runCatching {
+                val sampleRate = 44100
+                val minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
                 )
-                isLooping = true
-                prepare()
-                start()
+                val bufferSize = maxOf(minBuf, (sampleRate / 5) * 2)
+
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ALARM)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(bufferSize)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+
+                audioTrack = track
+                track.play()
+
+                val startTimeMs = System.currentTimeMillis()
+                while (isTonePlaying.get()) {
+                    val elapsedMs = System.currentTimeMillis() - startTimeMs
+                    val progress = min(1f, elapsedMs / 40_000f)
+                    val volume = 0.18f + (0.82f * progress)
+
+                    when {
+                        elapsedMs < 10_000L -> {
+                            writeBeep(track, sampleRate, durationMs = 110, volume = volume)
+                            writeSilence(track, sampleRate, durationMs = 890)
+                        }
+
+                        elapsedMs < 22_000L -> {
+                            repeat(2) { i ->
+                                if (!isTonePlaying.get()) return@repeat
+                                writeBeep(track, sampleRate, durationMs = 95, volume = volume)
+                                if (i == 0) writeSilence(track, sampleRate, durationMs = 85)
+                            }
+                            writeSilence(track, sampleRate, durationMs = 640)
+                        }
+
+                        elapsedMs < 36_000L -> {
+                            repeat(4) { i ->
+                                if (!isTonePlaying.get()) return@repeat
+                                writeBeep(track, sampleRate, durationMs = 85, volume = volume)
+                                if (i < 3) writeSilence(track, sampleRate, durationMs = 70)
+                            }
+                            writeSilence(track, sampleRate, durationMs = 360)
+                        }
+
+                        else -> {
+                            writeBeep(track, sampleRate, durationMs = 75, volume = 1.0f)
+                            writeSilence(track, sampleRate, durationMs = 60)
+                        }
+                    }
+                }
+
+                runCatching {
+                    track.stop()
+                    track.release()
+                }
             }
+        }.apply {
+            name = "MindWakeDigitalAlarmTone"
+            start()
+        }
+    }
+
+    private fun writeBeep(
+        track: AudioTrack,
+        sampleRate: Int,
+        durationMs: Int,
+        volume: Float,
+        freqHz: Double = 2400.0
+    ) {
+        if (!isTonePlaying.get()) return
+        val totalSamples = (sampleRate * durationMs) / 1000
+        val fadeSamples = min(totalSamples / 4, (sampleRate * 4) / 1000)
+        val samples = ShortArray(totalSamples)
+        val peak = Short.MAX_VALUE * 0.9 * volume
+
+        for (i in 0 until totalSamples) {
+            val t = i.toDouble() / sampleRate
+            val wave = 0.82 * sin(2.0 * PI * freqHz * t) +
+                0.18 * sin(2.0 * PI * (freqHz * 3.0) * t)
+
+            val envelope = when {
+                i < fadeSamples -> 0.5 * (1.0 - cos(PI * i / fadeSamples))
+                i >= totalSamples - fadeSamples -> {
+                    val remaining = totalSamples - 1 - i
+                    0.5 * (1.0 - cos(PI * remaining / fadeSamples))
+                }
+                else -> 1.0
+            }
+            samples[i] = (wave * envelope * peak).toInt()
+                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                .toShort()
+        }
+
+        if (isTonePlaying.get()) {
+            track.write(samples, 0, samples.size)
+        }
+    }
+
+    private fun writeSilence(track: AudioTrack, sampleRate: Int, durationMs: Int) {
+        val chunkMs = 20
+        val chunkSamples = (sampleRate * chunkMs) / 1000
+        val silence = ShortArray(chunkSamples)
+        var remaining = durationMs
+
+        while (remaining > 0 && isTonePlaying.get()) {
+            val writeLen = if (remaining >= chunkMs) {
+                chunkSamples
+            } else {
+                (sampleRate * remaining) / 1000
+            }
+            if (writeLen > 0) {
+                track.write(silence, 0, writeLen)
+            }
+            remaining -= chunkMs
         }
     }
 
@@ -121,11 +243,16 @@ class AlarmForegroundService : Service() {
     }
 
     private fun stopSound() {
+        isTonePlaying.set(false)
         runCatching {
-            mediaPlayer?.stop()
-            mediaPlayer?.release()
+            audioTrack?.pause()
+            audioTrack?.flush()
+            audioTrack?.stop()
+            audioTrack?.release()
         }
-        mediaPlayer = null
+        audioTrack = null
+        runCatching { toneThread?.join(250) }
+        toneThread = null
     }
 
     private fun stopVibration() {
@@ -154,7 +281,7 @@ class AlarmForegroundService : Service() {
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
             description = "Full-screen alarm alerts with wake-up challenges"
-            setSound(null, null) // Sound is handled via MediaPlayer with USAGE_ALARM
+            setSound(null, null)
             enableVibration(false)
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
