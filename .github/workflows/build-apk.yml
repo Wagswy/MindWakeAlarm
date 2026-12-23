@@ -15,12 +15,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Unpack project archive into repository
-        if: hashFiles('MindWakeAlarm-Android.zip') != ''
+      - name: Unpack project bundle into repository
+        if: hashFiles('project_bundle.txt') != ''
         run: |
-          unzip -o MindWakeAlarm-Android.zip -d /tmp/unpacked
+          base64 -d project_bundle.txt > /tmp/MindWakeAlarm.zip
+          unzip -o /tmp/MindWakeAlarm.zip -d /tmp/unpacked
           cp -r /tmp/unpacked/MindWakeAlarm/. .
-          rm -f MindWakeAlarm-Android.zip
+          rm -f project_bundle.txt /tmp/MindWakeAlarm.zip
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A
